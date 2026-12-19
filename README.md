@@ -15,6 +15,23 @@ Obsidian stores fold states in `localStorage`, which doesn't sync across devices
 - **On plugin load**: Imports existing fold states from settings to localStorage (or exports current localStorage state if no folds are saved)
 - **When you fold/unfold content**: Automatically saves the change to settings (debounced to 150ms)
 - **When settings change externally**: Automatically detects and syncs changes to localStorage
+- **Only real changes are written**: if no fold actually changed, `data.json` is left untouched, so sync tools and git don't see a change
+
+### File format
+
+`data.json` stores one line per note, sorted by path, so a git diff shows exactly which notes' folds changed:
+
+```json
+{
+  "enableSync": true,
+  "folds": {
+    "Notes/a.md": {"folds":[{"from":4,"to":14}],"lines":18},
+    "Notes/b.md": {"folds":[{"from":0,"to":0}],"lines":22}
+  }
+}
+```
+
+Older versions stored `folds` as a single string. It is migrated automatically on first load. Update the plugin on every device, because older versions can't read the new format.
 
 ## Installation
 

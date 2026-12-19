@@ -1,17 +1,38 @@
-import { Notice, Plugin } from 'obsidian'
-import { SyncFoldSettings, DEFAULT_SETTINGS } from './settings'
-import { FoldStateData, FoldedProperties } from './types'
+import { Notice, Plugin, normalizePath } from 'obsidian'
+import { DEFAULT_SETTINGS, SyncFoldSettings } from './settings'
+import { FoldStore, canonicalize } from './fold-store'
+import { parseDataFile, serializeDataFile } from './data-file'
+import { LocalStorageHook } from './local-storage-hook'
 import { log } from './log'
 
+const FLUSH_DELAY_MS = 150
+
 export default class SyncFolds extends Plugin {
-    settings: SyncFoldSettings
-    private debounceTimer: number | null = null
-    private originalSetItem: typeof Storage.prototype.setItem
-    private originalRemoveItem: typeof Storage.prototype.removeItem
-    private cachedFolds: FoldStateData = {}
+    settings: SyncFoldSettings = { ...DEFAULT_SETTINGS }
+    private store = new FoldStore()
+    private hook: LocalStorageHook | null = null
+    /** Fold changes waiting for the next flush; null means removed. */
+    private pending = new Map<string, string | null>()
+    private flushTimer: number | null = null
+    private writeChain: Promise<void> = Promise.resolve()
+    /** data.json exactly as this plugin last read or wrote it. */
+    private lastContent: string | null = null
 
     async onload() {
-        await this.loadSettings()
+        const raw = await this.readDataFile()
+        let data
+        try {
+            data = parseDataFile(raw)
+        } catch (e) {
+            // Never treat an unreadable file (e.g. merge conflict) as empty:
+            // exporting over it would discard the other device's folds.
+            console.error('[SyncFolds] Could not parse data.json:', e)
+            new Notice('Sync folds: data.json is invalid, fold sync is paused')
+            return
+        }
+
+        this.settings = data.settings
+        this.lastContent = raw
         log('Plugin loaded with settings:', this.settings)
 
         if (!this.settings.enableSync) {
@@ -19,27 +40,29 @@ export default class SyncFolds extends Plugin {
             return
         }
 
-        log('Intercepting localStorage')
-        this.interceptLocalStorage()
+        for (const [path, json] of data.folds) this.store.set(path, json)
 
-        const folds = this.getFoldsObject()
-        const hasSavedFolds = Object.keys(folds).length > 0
+        this.hook = new LocalStorageHook(
+            `${this.app.appId}-note-fold-`,
+            (path, value) => this.queueChange(path, value)
+        )
+        this.hook.install()
 
-        if (hasSavedFolds) {
-            log('Existing folds found in settings: importing to localStorage')
+        if (this.store.size > 0) {
             this.importFoldsToStorage()
         } else {
-            log('No folds in settings: exporting from localStorage')
-            await this.exportFoldsToFile()
+            this.exportFoldsFromStorage()
         }
-
-        this.cachedFolds = { ...this.getFoldsObject() }
+        // Writes only if the content differs: a first export, or a one-time
+        // migration from the old single-string format.
+        await this.persist()
 
         this.addCommand({
             id: 'export-fold-states',
             name: 'Export folds from local storage',
             callback: async () => {
-                await this.exportFoldsToFile()
+                this.exportFoldsFromStorage()
+                await this.persist()
                 new Notice('Fold states saved to settings')
             }
         })
@@ -47,7 +70,7 @@ export default class SyncFolds extends Plugin {
         this.addCommand({
             id: 'import-fold-states',
             name: 'Import folds into local storage',
-            callback: async () => {
+            callback: () => {
                 this.importFoldsToStorage()
                 new Notice('Fold states applied from settings')
             }
@@ -56,215 +79,144 @@ export default class SyncFolds extends Plugin {
         log('Plugin initialization complete')
     }
 
-    private getFoldsObject(): FoldStateData {
-        try {
-            return JSON.parse(this.settings.folds) as FoldStateData
-        } catch (e) {
-            console.error('Failed to parse folds string:', e)
-            return {}
+    onunload() {
+        log('Plugin unloading')
+        this.hook?.uninstall()
+        if (this.flushTimer !== null) {
+            window.clearTimeout(this.flushTimer)
+            void this.flush()
         }
-    }
-
-    // Helper to set folds from object
-    private setFoldsObject(folds: FoldStateData): void {
-        this.settings.folds = JSON.stringify(folds)
     }
 
     public async onExternalSettingsChange(): Promise<void> {
-        log('Fold states file changed externally: Syncing with localStorage')
+        if (!this.hook) return
 
-        const previousFolds = { ...this.cachedFolds }
-        await this.loadSettings()
-        const currentFolds = this.getFoldsObject()
-
-        const app = this.app 
-        const appId = app.appId
-
-        // Remove folds that were deleted
-        for (const filePath of Object.keys(previousFolds)) {
-            if (!currentFolds[filePath]) {
-                const key = `${appId}-note-fold-${filePath}`
-                this.originalRemoveItem.call(localStorage, key)
-                log('Removed fold from localStorage:', filePath)
-            }
-        }
-
-        // Upsert folds
-        for (const [filePath, foldData] of Object.entries(currentFolds)) {
-            if (
-                JSON.stringify(previousFolds[filePath]) !==
-                JSON.stringify(foldData)
-            ) {
-                const key = `${appId}-note-fold-${filePath}`
-                const value = JSON.stringify(foldData)
-                this.originalSetItem.call(localStorage, key, value)
-                log('Updated fold in localStorage:', filePath)
-            }
-        }
-
-        this.cachedFolds = currentFolds
-        log('localStorage sync complete')
-    }
-
-    onunload() {
-        log('Plugin unloading')
-        this.restoreLocalStorage()
-
-        if (this.debounceTimer !== null) {
-            window.clearTimeout(this.debounceTimer)
-        }
-    }
-
-    async loadSettings() {
-        this.settings = Object.assign(
-            {},
-            DEFAULT_SETTINGS,
-            await this.loadData() as Partial<SyncFoldSettings>
-        )
-    }
-
-    async saveSettings() {
-        await this.saveData(this.settings)
-    }
-
-    interceptLocalStorage() {
-        const app = this.app
-        const appId = app.appId
-        const foldPrefix = `${appId}-note-fold-`
-
-        log('Setting up localStorage interception with prefix:', foldPrefix)
-
-        this.originalSetItem = localStorage.setItem.bind(localStorage) as typeof Storage.prototype.setItem
-        this.originalRemoveItem = localStorage.removeItem.bind(localStorage) as typeof Storage.prototype.removeItem
-
-        localStorage.setItem = (key: string, value: string) => {
-            this.originalSetItem(key, value)
-
-            if (key.startsWith(foldPrefix)) {
-                const filePath = key.replace(foldPrefix, '')
-                log('Fold state changed:', filePath)
-                this.debouncedSyncFile(filePath, value)
-            }
-        }
-
-        localStorage.removeItem = (key: string) => {
-            this.originalRemoveItem(key)
-
-            if (key.startsWith(foldPrefix)) {
-                const filePath = key.replace(foldPrefix, '')
-                log('Fold state removed:', filePath)
-                this.debouncedSyncFile(filePath, null)
-            }
-        }
-    }
-
-    restoreLocalStorage() {
-        if (this.originalSetItem) {
-            localStorage.setItem = this.originalSetItem
-        }
-        if (this.originalRemoveItem) {
-            localStorage.removeItem = this.originalRemoveItem
-        }
-    }
-
-    debouncedSyncFile(filePath: string, value: string | null) {
-        if (this.debounceTimer !== null) {
-            window.clearTimeout(this.debounceTimer)
-        }
-
-        log('Debouncing file sync (150ms) for:', filePath)
-
-        this.debounceTimer = window.setTimeout(() => {
-            log('Executing debounced file sync for:', filePath)
-            this.upsertFoldStateForFile(filePath, value)
-                .then(() => { this.debounceTimer = null })
-                .catch(console.error)
-        }, 150)
-    }
-
-    private async exportFoldsToFile() {
-        if (!this.settings.enableSync) {
-            log('Sync disabled, skipping export')
+        const raw = await this.readDataFile()
+        if (raw === null || raw === this.lastContent) {
+            log('data.json unchanged, ignoring change event')
             return
         }
 
-        log('Exporting localStorage folds → settings.folds')
+        let data
+        try {
+            data = parseDataFile(raw)
+        } catch (e) {
+            console.error('[SyncFolds] Ignoring invalid external data.json:', e)
+            return
+        }
 
-        const app = this.app
-        const appId = app.appId
-        const folds: FoldStateData = {}
+        log('data.json changed externally: syncing with localStorage')
+        this.lastContent = raw
+        this.settings = data.settings
 
-        for (let i = 0; i < localStorage.length; i++) {
-            const key = localStorage.key(i)
-            if (key?.startsWith(`${appId}-note-fold-`)) {
-                const filePath = key.replace(`${appId}-note-fold-`, '')
-                const value = localStorage.getItem(key)
+        const incoming = new Map(data.folds)
+        let removed = 0
+        let updated = 0
 
-                if (!value) continue
+        for (const path of this.store.paths()) {
+            if (!incoming.has(path)) {
+                this.store.delete(path)
+                this.hook.remove(path)
+                removed++
+            }
+        }
 
-                try {
-                    folds[filePath] = JSON.parse(value) as FoldedProperties
-                } catch (e) {
-                    console.error(`Failed to parse fold for ${filePath}`, e)
+        for (const [path, json] of incoming) {
+            if (this.store.set(path, json)) {
+                this.hook.set(path, json)
+                updated++
+            }
+        }
+
+        log(`localStorage sync complete: ${updated} updated, ${removed} removed`)
+    }
+
+    private get dataPath(): string {
+        return normalizePath(`${this.manifest.dir ?? ''}/data.json`)
+    }
+
+    private async readDataFile(): Promise<string | null> {
+        const adapter = this.app.vault.adapter
+        if (!(await adapter.exists(this.dataPath))) return null
+        return adapter.read(this.dataPath)
+    }
+
+    /**
+     * Writes data.json, unless its content would be identical to what is
+     * already on disk. Writes are serialized so they never interleave.
+     */
+    private persist(): Promise<void> {
+        this.writeChain = this.writeChain
+            .then(async () => {
+                const content = serializeDataFile(this.settings, this.store)
+                if (content === this.lastContent) {
+                    log('Fold states unchanged, skipping write')
+                    return
                 }
-            }
-        }
-
-        this.setFoldsObject(folds)
-        this.cachedFolds = { ...folds }
-        await this.saveSettings()
-
-        log('Saved', Object.keys(folds).length, 'fold states to settings')
+                this.lastContent = content
+                await this.app.vault.adapter.write(this.dataPath, content)
+                log('Saved', this.store.size, 'fold states')
+            })
+            .catch((e) => console.error('[SyncFolds] Failed to save folds:', e))
+        return this.writeChain
     }
 
-    private importFoldsToStorage() {
-        const folds = this.getFoldsObject()
-
-        log(
-            'Importing',
-            Object.keys(folds).length,
-            'folds from settings → localStorage'
-        )
-
-        const app = this.app 
-        const appId = app.appId
-
-        for (const [filePath, foldData] of Object.entries(folds)) {
-            log(filePath, foldData)
-            const key = `${appId}-note-fold-${filePath}`
-            const value = JSON.stringify(foldData)
-            this.originalSetItem.call(localStorage, key, value)
-        }
-
-        this.cachedFolds = { ...folds }
-        log('Fold states imported successfully')
+    private queueChange(path: string, value: string | null): void {
+        this.pending.set(path, value)
+        if (this.flushTimer !== null) window.clearTimeout(this.flushTimer)
+        this.flushTimer = window.setTimeout(() => void this.flush(), FLUSH_DELAY_MS)
     }
 
-    private async upsertFoldStateForFile(filePath: string, value: string | null) {
-        if (!this.settings.enableSync) {
-            log('Sync disabled, skipping upsert')
-            return
+    /** Applies queued changes and writes once if any fold actually changed. */
+    private async flush(): Promise<void> {
+        this.flushTimer = null
+        const batch = this.pending
+        this.pending = new Map()
+
+        let changed = false
+        for (const [path, value] of batch) {
+            if (value === null) {
+                changed = this.store.delete(path) || changed
+                continue
+            }
+            const json = canonicalize(value)
+            if (json === null) {
+                console.error('[SyncFolds] Ignoring invalid fold data for', path)
+                continue
+            }
+            changed = this.store.set(path, json) || changed
         }
 
-        log('Upserting fold state for:', filePath)
+        if (changed) await this.persist()
+        else log('No fold changes in batch of', batch.size)
+    }
 
-        const folds = this.getFoldsObject()
+    /** Makes the store match localStorage. */
+    private exportFoldsFromStorage(): void {
+        if (!this.hook) return
+        const local = this.hook.readAll()
 
-        if (value === null) {
-            delete folds[filePath]
-            log('Removed fold state for:', filePath)
-        } else {
-            try {
-                folds[filePath] = JSON.parse(value) as FoldedProperties
-                log('Updated fold state for:', filePath)
-            } catch (e) {
-                console.error('Failed to parse fold JSON:', e)
-                return
+        for (const path of this.store.paths()) {
+            if (!local.has(path)) this.store.delete(path)
+        }
+        for (const [path, value] of local) {
+            const json = canonicalize(value)
+            if (json !== null) this.store.set(path, json)
+        }
+        log('Exported', this.store.size, 'fold states from localStorage')
+    }
+
+    /** Writes stored folds to localStorage, skipping keys already up to date. */
+    private importFoldsToStorage(): void {
+        if (!this.hook) return
+        let written = 0
+        for (const path of this.store.paths()) {
+            const json = this.store.get(path) as string
+            if (this.hook.get(path) !== json) {
+                this.hook.set(path, json)
+                written++
             }
         }
-
-        this.setFoldsObject(folds)
-        this.cachedFolds = { ...folds }
-        await this.saveSettings()
+        log(`Imported folds: ${written} of ${this.store.size} needed writing`)
     }
 }
